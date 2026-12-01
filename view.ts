@@ -124,17 +124,27 @@ function summarizeTodoCounts(items: readonly TodoItem[]): {
   return { completed, inProgress, blocked, cancelled };
 }
 
+function formatProgressSummary(total: number, completed: number, cancelled: number): string {
+  if (completed === total) return `${completed}/${total} 全部完成`;
+  if (completed + cancelled === total) return `已结束 · ${completed} 项完成 · ${cancelled} 项取消`;
+  return `${completed}/${total} 完成`;
+}
+
 function renderHeaderLine(items: TodoItem[], maxWidth: number, theme: TodoTheme | undefined, collapsed: boolean): string {
   const { completed, inProgress, blocked, cancelled } = summarizeTodoCounts(items);
-  const summary = `${completed}/${items.length} ${completed === items.length ? "全部完成" : "完成"}`;
+  const summary = formatProgressSummary(items.length, completed, cancelled);
   const line = rail(theme) + paint(theme, "muted", `${collapsed ? "▸" : "▾"} 待办 `)
     + paintBold(theme, paint(theme, completed === items.length ? "success" : "accent", summary))
     + (inProgress > 1 ? paint(theme, "accent", ` · ${inProgress} 项进行中`) : "")
     + (blocked ? paint(theme, "warning", ` · ${blocked} 项受阻`) : "")
-    + (cancelled ? paint(theme, "dim", ` · ${cancelled} 项取消`) : "");
+    + (cancelled && completed + cancelled < items.length ? paint(theme, "dim", ` · ${cancelled} 项取消`) : "");
+  const active = collapsed && inProgress === 1 ? items.find(item => item.status === "in_progress") : undefined;
+  const activeText = active ? ` · ◐ #${active.id} ${sanitizeText(active.text)}` : "";
+  const remaining = Math.max(0, maxWidth - visibleWidth(line));
+  const activePart = activeText && remaining > 3 ? truncateText(activeText, remaining) : "";
   const hint = ` · Alt+T ${collapsed ? "展开" : "折叠"}`;
   // Preserve counts and warnings before the optional keyboard hint.
-  return truncateText(line + (visibleWidth(line + hint) <= maxWidth ? paint(theme, "dim", hint) : ""), maxWidth);
+  return truncateText(line + paint(theme, "accent", activePart) + (visibleWidth(line + activePart + hint) <= maxWidth ? paint(theme, "dim", hint) : ""), maxWidth);
 }
 
 function renderTaskLines(item: TodoItem, idWidth: number, maxWidth: number, theme?: TodoTheme, wrap = false): string[] {
@@ -170,10 +180,15 @@ export function renderWidgetLines(
   if (options.collapsed) return lines;
   const idWidth = Math.max(...items.map(item => String(item.id).length)) + 1;
   const priority: Record<TodoStatus, number> = { in_progress: 0, blocked: 1, pending: 2, completed: 3, cancelled: 4 };
-  const shown = [...items]
-    .sort((a, b) => priority[a.status] - priority[b.status] || a.id - b.id)
-    .slice(0, MAX_WIDGET_ITEMS)
-    .sort((a, b) => a.id - b.id);
+  const shown: TodoItem[] = [];
+  let taskLines = 0;
+  for (const item of [...items].sort((a, b) => priority[a.status] - priority[b.status] || a.id - b.id)) {
+    const cost = item.status === "blocked" && item.reason ? 2 : 1;
+    if (shown.length >= MAX_WIDGET_ITEMS || taskLines + cost > 6) continue;
+    shown.push(item);
+    taskLines += cost;
+  }
+  shown.sort((a, b) => a.id - b.id);
   for (const item of shown) lines.push(...renderTaskLines(item, idWidth, maxWidth, theme));
   const hidden = items.length - shown.length;
   const hint = hidden ? `另有 ${hidden} 项 · /todos 查看全部` : "/todos 查看详情";
@@ -195,7 +210,8 @@ export function formatTodoDialogTitle(items: TodoItem[]): string {
     return "待办事项 · 暂无任务 (按 ESC 退出)";
   }
   const { completed, inProgress, cancelled } = summarizeTodoCounts(items);
-  return `待办事项 · ${completed}/${items.length} 完成${inProgress > 1 ? ` · ${inProgress} 项进行中` : ""}${cancelled ? ` · ${cancelled} 项取消` : ""} (按 ESC 退出)`;
+  const summary = formatProgressSummary(items.length, completed, cancelled);
+  return `待办事项 · ${summary}${inProgress > 1 ? ` · ${inProgress} 项进行中` : ""}${cancelled && completed + cancelled < items.length ? ` · ${cancelled} 项取消` : ""} (按 ESC 退出)`;
 }
 
 /** Plain, model-facing list with explicit status labels. */

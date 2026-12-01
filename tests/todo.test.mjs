@@ -518,14 +518,14 @@ test("UI rendering: long plans show at most six tasks, prioritizing active work 
   assert.match(lines[0], /11\/12 完成 · 1 项受阻/);
   assert.match(lines[5], /✖ #5  Task 5/);
   assert.match(lines[6], /└ 等待接口/);
-  assert.equal(lines.filter(l => /#\d+/.test(l)).length, 6);
+  assert.equal(lines.filter(l => /#\d+/.test(l)).length, 5);
   await run({action: "update", updates: [
     {id: 12, status: "in_progress"},
     ...[7, 8, 9, 10, 11].map(id => ({id, status: "pending"})),
   ]});
   lines = mock.getWidgetContent(120);
-  assert.deepEqual(lines.flatMap(l => [...l.matchAll(/#(\d+)/g)].map(m => Number(m[1]))), [5, 7, 8, 9, 10, 12]);
-  assert.match(lines.at(-1), /另有 6 项.*\/todos/);
+  assert.deepEqual(lines.flatMap(l => [...l.matchAll(/#(\d+)/g)].map(m => Number(m[1]))), [5, 7, 8, 9, 12]);
+  assert.match(lines.at(-1), /另有 7 项.*\/todos/);
   const listed = await run({action: "list"});
   assert.equal(listed.structuredContent.items.length, 12);
   await run({action: "set", items: Array.from({length: 6}, (_, i) => ({text: `Short ${i}`}))});
@@ -1138,7 +1138,7 @@ test("UI rendering: parallel in_progress count appears in widget header and /tod
   const lines = mock.getWidgetContent(120);
   assert.match(lines[0], /待办 1\/7 完成 · 2 项进行中 · 1 项受阻/);
   assert.equal(lines.filter(l => /◐/.test(l)).length, 2, "all parallel in_progress tasks shown in widget");
-  assert.match(lines.at(-1), /另有 1 项 · \/todos 查看全部/);
+  assert.match(lines.at(-1), /另有 2 项 · \/todos 查看全部/);
 
   // Collapsed header still displays parallel count
   await ext.shortcuts.get("alt+t").handler(mock.ctx);
@@ -1150,4 +1150,72 @@ test("UI rendering: parallel in_progress count appears in widget header and /tod
   await todosCmd.handler("", mock.ctx);
   const detailLines = mock.getDetails().component.render(80).map(l => tui.stripTerminalSequences(l));
   assert.match(detailLines[0], /待办事项 · 1\/7 完成 · 2 项进行中/);
+});
+
+test("UI regression: collapsed single active task is sanitized and preserves blocked count", async () => {
+  const { getHostRoot } = await import("./harness.mjs");
+  const tui = await import(getHostRoot() + "/@earendil-works/pi-tui/dist/index.js");
+  const { tool, todosCmd, createMockContext } = await createExtensionTestHarness();
+  const mock = createMockContext();
+  await tool.definition.execute("set-ui", { action: "set", items: [
+    { text: "中文任务\x1b[31m安全\x1b[0m", status: "in_progress" },
+    { text: "Blocked", status: "blocked", reason: "waiting" },
+  ] }, undefined, undefined, mock.ctx);
+  await todosCmd.handler("toggle", mock.ctx);
+  const wide = mock.getWidgetContent(120)[0];
+  assert.match(wide, /1 项受阻/);
+  assert.match(wide, /◐ #1 中文任务安全/);
+  assert.doesNotMatch(wide, /\x1b/);
+  const narrow = mock.getWidgetContent(35)[0];
+  assert.match(narrow, /1 项受阻/);
+  assert.ok(tui.visibleWidth(narrow) <= 35);
+});
+
+test("UI regression: closed mixed and cancelled plans report closure", async () => {
+  const { tool, createMockContext } = await createExtensionTestHarness();
+  const mock = createMockContext();
+  for (const items of [
+    [{ text: "Done", status: "completed" }, { text: "Cancelled", status: "cancelled" }],
+    [{ text: "Cancelled", status: "cancelled" }],
+  ]) {
+    await tool.definition.execute("closed-ui", { action: "set", items }, undefined, undefined, mock.ctx);
+    assert.match(mock.getWidgetContent(120)[0], /已结束/);
+  }
+});
+
+for (const [name, items, summary] of [
+  ["all completed", [{ text: "A", status: "completed" }, { text: "B", status: "completed" }], "2/2 全部完成"],
+  ["mixed closed", [{ text: "A", status: "completed" }, { text: "B", status: "cancelled" }], "已结束 · 1 项完成 · 1 项取消"],
+  ["all cancelled", [{ text: "A", status: "cancelled" }, { text: "B", status: "cancelled" }], "已结束 · 0 项完成 · 2 项取消"],
+]) {
+  test(`terminal summary: ${name}`, async () => {
+    const { getHostRoot } = await import("./harness.mjs");
+    const tui = await import(getHostRoot() + "/@earendil-works/pi-tui/dist/index.js");
+    const { tool, todosCmd, createMockContext } = await createExtensionTestHarness();
+    const mock = createMockContext();
+    await tool.definition.execute("terminal-summary", { action: "set", items }, undefined, undefined, mock.ctx);
+    assert.equal(mock.getWidgetContent(120)[0], `│ ▾ 待办 ${summary} · Alt+T 折叠`);
+    await todosCmd.handler("", mock.ctx);
+    assert.equal(tui.stripTerminalSequences(mock.getDetails().component.render(120)[0]), `待办事项 · ${summary} (按 ESC 退出)`);
+  });
+}
+
+test("UI regression: blocked reasons fit eight widget lines and details stay complete", async () => {
+  const { getHostRoot } = await import("./harness.mjs");
+  const tui = await import(getHostRoot() + "/@earendil-works/pi-tui/dist/index.js");
+  const { tool, todosCmd, createMockContext } = await createExtensionTestHarness();
+  const mock = createMockContext();
+  const items = Array.from({ length: 6 }, (_, i) => ({ text: `任务${i + 1}`, status: "blocked", reason: `原因${i + 1}` }));
+  await tool.definition.execute("blocked-ui", { action: "set", items }, undefined, undefined, mock.ctx);
+  const lines = mock.getWidgetContent(80);
+  assert.equal(lines.length, 8);
+  assert.match(lines.at(-1), /另有 3 项/);
+  assert.match(lines.join("\n"), /任务3/);
+  assert.doesNotMatch(lines.join("\n"), /任务4/);
+  await todosCmd.handler("", mock.ctx);
+  const details = mock.getDetails().component.render(80).map(l => tui.stripTerminalSequences(l)).join("\n");
+  for (let i = 1; i <= 6; i++) {
+    assert.match(details, new RegExp(`任务${i}`));
+    assert.match(details, new RegExp(`原因${i}`));
+  }
 });
