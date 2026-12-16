@@ -213,3 +213,158 @@ test("snapshot recovery restores both historical single-active and parallel mult
   );
   assert.equal(parallelMock.notifications.some(n => n.type === "warning"), false);
 });
+
+test("stale-write guard: expectedVersion and expectedHash prevent overwriting newer state", async () => {
+  const harness = await createExtensionTestHarness();
+  const { tool, customEntries, sentMessages, createMockContext } = harness;
+  const { ctx } = createMockContext();
+
+  // Initial list: version 0
+  const initial = await tool.definition.execute("list-0", { action: "list" }, undefined, undefined, ctx);
+  assert.equal(initial.structuredContent.stateVersion, 0);
+  assert.ok(initial.structuredContent.stateHash);
+
+  // Set with matching expectedVersion and expectedHash succeeds -> version 1
+  const set1 = await tool.definition.execute("set-1", {
+    action: "set",
+    items: [{ text: "Step 1", status: "in_progress" }],
+    expectedVersion: initial.structuredContent.stateVersion,
+    expectedHash: initial.structuredContent.stateHash,
+  }, undefined, undefined, ctx);
+  assert.equal(set1.isError, undefined);
+  assert.equal(set1.structuredContent.stateVersion, 1);
+  assert.notEqual(set1.structuredContent.stateHash, initial.structuredContent.stateHash);
+
+  // Stale expectedVersion (0) is rejected atomically without mutating state
+  const entriesBeforeStale = customEntries.length;
+  const msgsBeforeStale = sentMessages.length;
+  const staleVersionRes = await tool.definition.execute("stale-ver", {
+    action: "update",
+    updates: [{ id: 1, status: "completed" }],
+    expectedVersion: 0,
+  }, undefined, undefined, ctx);
+  assert.equal(staleVersionRes.isError, true);
+  assert.match(staleVersionRes.structuredContent.error, /Stale write rejected/);
+  assert.equal(staleVersionRes.structuredContent.stateVersion, 1);
+  assert.equal(staleVersionRes.structuredContent.stateHash, set1.structuredContent.stateHash);
+  assert.equal(staleVersionRes.structuredContent.items[0].status, "in_progress");
+  assert.equal(customEntries.length, entriesBeforeStale);
+  assert.equal(sentMessages.length, msgsBeforeStale);
+
+  // Stale expectedHash is rejected atomically
+  const staleHashRes = await tool.definition.execute("stale-hash", {
+    action: "clear",
+    expectedHash: initial.structuredContent.stateHash,
+  }, undefined, undefined, ctx);
+  assert.equal(staleHashRes.isError, true);
+  assert.match(staleHashRes.structuredContent.error, /Stale write rejected/);
+  assert.equal(staleHashRes.structuredContent.items.length, 1);
+  assert.equal(customEntries.length, entriesBeforeStale);
+  assert.equal(sentMessages.length, msgsBeforeStale);
+
+  // Retry with current version and hash succeeds -> version 2
+  const retryRes = await tool.definition.execute("retry-1", {
+    action: "update",
+    updates: [{ id: 1, status: "completed" }],
+    expectedVersion: set1.structuredContent.stateVersion,
+    expectedHash: set1.structuredContent.stateHash,
+  }, undefined, undefined, ctx);
+  assert.equal(retryRes.isError, undefined);
+  assert.equal(retryRes.structuredContent.stateVersion, 2);
+  assert.equal(retryRes.structuredContent.items[0].status, "completed");
+});
+
+test("stale-write guard: detects concurrent branch writes from another subagent", async () => {
+  const harness = await createExtensionTestHarness();
+  const { tool, customEntries, createMockContext } = harness;
+  const { ctx } = createMockContext();
+
+  const set1 = await tool.definition.execute("set-1", {
+    action: "set",
+    items: [{ text: "Shared task", status: "pending" }],
+  }, undefined, undefined, ctx);
+  assert.equal(set1.isError, undefined);
+  const entriesBeforeConcurrent = customEntries.length;
+
+  // Simulate another subagent appending a newer snapshot directly to the branch
+  customEntries.push({
+    type: "custom",
+    customType: "pi-todo-state",
+    data: {
+      version: 1,
+      stateVersion: 2,
+      items: [
+        { id: 1, text: "Shared task", status: "completed" },
+        { id: 2, text: "Subagent added task", status: "in_progress" },
+      ],
+    },
+  });
+
+  // Our stale update must be rejected and synced to the newer branch state
+  const staleRes = await tool.definition.execute("stale-update", {
+    action: "update",
+    updates: [{ id: 1, status: "in_progress" }],
+  }, undefined, undefined, ctx);
+  assert.equal(staleRes.isError, true);
+  assert.match(staleRes.structuredContent.error, /Stale state/);
+  assert.equal(staleRes.structuredContent.items.length, 2);
+  assert.equal(staleRes.structuredContent.items[0].status, "completed");
+  assert.equal(staleRes.structuredContent.items[1].text, "Subagent added task");
+  assert.equal(customEntries.length, entriesBeforeConcurrent + 1, "rejected stale write must not append");
+
+  // Subsequent write after syncing succeeds
+  const nextRes = await tool.definition.execute("next-update", {
+    action: "update",
+    updates: [{ id: 2, status: "completed" }],
+    expectedVersion: staleRes.structuredContent.stateVersion,
+    expectedHash: staleRes.structuredContent.stateHash,
+  }, undefined, undefined, ctx);
+  assert.equal(nextRes.isError, undefined);
+  assert.equal(nextRes.structuredContent.items[1].status, "completed");
+});
+
+test("headless (json/print) mode skips TUI widget rendering and empty list auto-hides panel", async () => {
+  const harness = await createExtensionTestHarness();
+  const { tool, todosCmd, ext, createMockContext } = harness;
+
+  for (const overrides of [
+    { mode: "json", hasUI: false },
+    { mode: "print", hasUI: false },
+    { mode: "tui", hasUI: false },
+  ]) {
+    let setWidgetCalls = 0;
+    let customCalls = 0;
+    const mock = createMockContext({
+      ...overrides,
+      ui: {
+        setWidget: () => { setWidgetCalls++; },
+        custom: async () => { customCalls++; },
+      },
+    });
+
+    await ext.handlers.get("session_start")[0]({ type: "session_start", reason: "startup" }, mock.ctx);
+    await tool.definition.execute("headless-set", {
+      action: "set",
+      items: [{ text: "Headless task", status: "in_progress" }],
+    }, undefined, undefined, mock.ctx);
+    await todosCmd.handler("", mock.ctx);
+    await todosCmd.handler("toggle", mock.ctx);
+    await tool.definition.execute("headless-clear", { action: "clear" }, undefined, undefined, mock.ctx);
+
+    assert.equal(setWidgetCalls, 0, `setWidget must not be called in ${overrides.mode} (hasUI=${overrides.hasUI})`);
+    assert.equal(customCalls, 0, `/todos dialog must not open in ${overrides.mode} (hasUI=${overrides.hasUI})`);
+  }
+
+  // TUI mode: widget shows on set, and auto-hides (clears widget) when list becomes empty
+  const tuiMock = createMockContext({ mode: "tui", hasUI: true });
+  await tool.definition.execute("tui-set", {
+    action: "set",
+    items: [{ text: "Visible task", status: "in_progress" }],
+  }, undefined, undefined, tuiMock.ctx);
+  assert.ok(tuiMock.getWidgetContent(80), "widget should render when items exist");
+
+  const comp = tuiMock.getWidgetComponent();
+  await tool.definition.execute("tui-clear", { action: "clear" }, undefined, undefined, tuiMock.ctx);
+  assert.equal(tuiMock.getWidgetRaw(), undefined, "clear must auto-hide widget by setting undefined");
+  assert.deepEqual(comp.render(80), [], "existing widget component must render empty when list becomes empty");
+});
