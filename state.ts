@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 export const MAX_ITEMS = 20;
 export const MAX_TEXT = 160;
 export const MAX_REASON = 240;
@@ -14,6 +16,8 @@ export interface TodoItem {
 export interface TodoStateSnapshot {
   version: 1;
   items: TodoItem[];
+  stateVersion?: number;
+  hash?: string;
 }
 
 export interface TodoSetItemInput {
@@ -29,10 +33,19 @@ export interface TodoUpdateItemInput {
   reason?: string;
 }
 
+export interface TodoWriteOptions {
+  expectedVersion?: number;
+  expectedHash?: string;
+}
+
 export interface TodoMutationResult {
   success: boolean;
   error?: string;
   errors?: string[];
+}
+
+export function computeStateHash(items: readonly TodoItem[]): string {
+  return createHash("sha256").update(JSON.stringify(items)).digest("hex").slice(0, 12);
 }
 
 function cloneItems(items: readonly TodoItem[]): TodoItem[] {
@@ -208,6 +221,10 @@ export function validateSnapshotItems(
 
 export class TodoStateManager {
   private items: TodoItem[] = [];
+  private stateVersion = 0;
+  private stateHash = computeStateHash([]);
+  private baselineBranchIndex = -1;
+  private baselineBranchHash: string | undefined = undefined;
   private readonly appendEntryFn?: (type: string, data: TodoStateSnapshot) => void;
 
   constructor(appendEntryFn?: (type: string, data: TodoStateSnapshot) => void) {
@@ -218,14 +235,104 @@ export class TodoStateManager {
     return cloneItems(this.items);
   }
 
+  public getStateVersion(): number {
+    return this.stateVersion;
+  }
+
+  public getStateHash(): string {
+    return this.stateHash;
+  }
+
+  private validateWritePrecondition(options?: TodoWriteOptions): TodoMutationResult | undefined {
+    if (!options) {
+      return undefined;
+    }
+    if (options.expectedVersion !== undefined) {
+      if (
+        typeof options.expectedVersion !== "number" ||
+        !Number.isInteger(options.expectedVersion) ||
+        options.expectedVersion < 0
+      ) {
+        return failure(["expectedVersion must be a non-negative integer"]);
+      }
+      if (options.expectedVersion !== this.stateVersion) {
+        return failure([
+          `Stale write rejected: expected version ${options.expectedVersion}, current version is ${this.stateVersion}`,
+        ]);
+      }
+    }
+    if (options.expectedHash !== undefined) {
+      if (typeof options.expectedHash !== "string" || options.expectedHash.trim().length === 0) {
+        return failure(["expectedHash must be a non-empty string"]);
+      }
+      if (options.expectedHash !== this.stateHash) {
+        return failure([
+          `Stale write rejected: expected hash '${options.expectedHash}', current hash is '${this.stateHash}'`,
+        ]);
+      }
+    }
+    return undefined;
+  }
+
+  private getLatestBranchSnapshotInfo(branch: unknown[]): { index: number; hash?: string } {
+    for (let i = branch.length - 1; i >= 0; i--) {
+      const entry = branch[i] as { type?: string; customType?: string; data?: unknown };
+      if (entry && entry.type === "custom" && entry.customType === "pi-todo-state") {
+        const data = entry.data as { hash?: unknown; items?: unknown } | undefined;
+        if (data && typeof data === "object") {
+          if (typeof data.hash === "string") {
+            return { index: i, hash: data.hash };
+          }
+          if (Array.isArray(data.items)) {
+            return { index: i, hash: computeStateHash(data.items as TodoItem[]) };
+          }
+        }
+        return { index: i, hash: "__invalid__" };
+      }
+    }
+    return { index: -1 };
+  }
+
+  public checkBranchFreshness(branch: unknown[]): { fresh: boolean; error?: string } {
+    if (!Array.isArray(branch)) {
+      return { fresh: true };
+    }
+    const latest = this.getLatestBranchSnapshotInfo(branch);
+    if (latest.index === -1) {
+      if (this.baselineBranchIndex >= 0) {
+        return {
+          fresh: false,
+          error: "Stale state: todo branch was reset concurrently; reload with 'list' and retry",
+        };
+      }
+      return { fresh: true };
+    }
+    if (latest.index === this.baselineBranchIndex && latest.hash === this.baselineBranchHash) {
+      return { fresh: true };
+    }
+    if (latest.hash === this.stateHash) {
+      this.baselineBranchIndex = latest.index;
+      this.baselineBranchHash = latest.hash;
+      return { fresh: true };
+    }
+    return {
+      fresh: false,
+      error: "Stale state: todo list was modified concurrently on this branch; reload with 'list' and retry",
+    };
+  }
+
   private commitState(candidate: TodoItem[]): TodoMutationResult {
     if (areTodoItemsEqual(this.items, candidate)) {
       return { success: true };
     }
 
+    const nextVersion = this.stateVersion + 1;
+    const nextHash = computeStateHash(candidate);
     const snapshot: TodoStateSnapshot = {
       version: 1,
       items: cloneItems(candidate),
+      stateVersion: nextVersion,
+      hash: nextHash,
     };
 
     if (this.appendEntryFn) {
@@ -238,10 +345,17 @@ export class TodoStateManager {
     }
 
     this.items = candidate;
+    this.stateVersion = nextVersion;
+    this.stateHash = nextHash;
     return { success: true };
   }
 
-  public set(rawItems: TodoSetItemInput[]): TodoMutationResult {
+  public set(rawItems: TodoSetItemInput[], options?: TodoWriteOptions): TodoMutationResult {
+    const preconditionError = this.validateWritePrecondition(options);
+    if (preconditionError) {
+      return preconditionError;
+    }
+
     if (!Array.isArray(rawItems)) {
       return failure(["Items must be an array"]);
     }
@@ -306,7 +420,12 @@ export class TodoStateManager {
     return this.commitState(candidate);
   }
 
-  public update(updates: TodoUpdateItemInput[]): TodoMutationResult {
+  public update(updates: TodoUpdateItemInput[], options?: TodoWriteOptions): TodoMutationResult {
+    const preconditionError = this.validateWritePrecondition(options);
+    if (preconditionError) {
+      return preconditionError;
+    }
+
     if (!Array.isArray(updates) || updates.length === 0) {
       return failure(["Updates array cannot be empty"]);
     }
@@ -385,33 +504,56 @@ export class TodoStateManager {
     return this.commitState(candidate);
   }
 
-  public clear(): TodoMutationResult {
+  public clear(options?: TodoWriteOptions): TodoMutationResult {
+    const preconditionError = this.validateWritePrecondition(options);
+    if (preconditionError) {
+      return preconditionError;
+    }
     return this.commitState([]);
   }
 
   public restoreFromBranch(branch: unknown[], notifyWarning?: (msg: string) => void): boolean {
     if (!Array.isArray(branch) || branch.length === 0) {
       this.items = [];
+      this.stateVersion = 0;
+      this.stateHash = computeStateHash([]);
+      this.baselineBranchIndex = -1;
+      this.baselineBranchHash = undefined;
       return true;
     }
 
     let latestEntry: { data?: unknown } | null = null;
+    let latestIndex = -1;
     for (let i = branch.length - 1; i >= 0; i--) {
       const entry = branch[i] as { type?: string; customType?: string; data?: unknown };
       if (entry && entry.type === "custom" && entry.customType === "pi-todo-state") {
         latestEntry = entry;
+        latestIndex = i;
         break;
       }
     }
 
     if (!latestEntry) {
       this.items = [];
+      this.stateVersion = 0;
+      this.stateHash = computeStateHash([]);
+      this.baselineBranchIndex = -1;
+      this.baselineBranchHash = undefined;
       return true;
     }
 
-    const data = latestEntry.data as { version?: unknown; items?: unknown };
+    const data = latestEntry.data as {
+      version?: unknown;
+      items?: unknown;
+      stateVersion?: unknown;
+      hash?: unknown;
+    };
     if (!data || typeof data !== "object" || data.version !== 1 || !Array.isArray(data.items)) {
       this.items = [];
+      this.stateVersion = 0;
+      this.stateHash = computeStateHash([]);
+      this.baselineBranchIndex = latestIndex;
+      this.baselineBranchHash = "__invalid__";
       notifyWarning?.("Invalid todo state snapshot found in session; resetting state to empty.");
       return false;
     }
@@ -419,11 +561,22 @@ export class TodoStateManager {
     const validation = validateSnapshotItems(data.items);
     if (!validation.valid || !validation.items) {
       this.items = [];
+      this.stateVersion = 0;
+      this.stateHash = computeStateHash([]);
+      this.baselineBranchIndex = latestIndex;
+      this.baselineBranchHash = typeof data.hash === "string" ? data.hash : computeStateHash(data.items as TodoItem[]);
       notifyWarning?.(`Invalid todo snapshot: ${validation.error}; resetting state to empty.`);
       return false;
     }
 
     this.items = validation.items;
+    this.stateHash = computeStateHash(validation.items);
+    this.baselineBranchIndex = latestIndex;
+    this.baselineBranchHash = typeof data.hash === "string" ? data.hash : this.stateHash;
+    this.stateVersion =
+      typeof data.stateVersion === "number" && Number.isInteger(data.stateVersion) && data.stateVersion >= 0
+        ? data.stateVersion
+        : 1;
     return true;
   }
 }
